@@ -652,7 +652,7 @@ startRec = async function(){
   try { stream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true, noiseSuppression:true, autoGainControl:false}}); }
   catch(e){ $("recStatus").textContent = "Microphone permission was blocked. Allow the microphone, or type the transcript."; return; }
   if ("speechSynthesis" in window) speechSynthesis.cancel();
-  const R = recState; SIM = null;
+  const R = recState; SIM = null; pendingAudio = false; { const w = $("typeWhy"); if (w) w.remove(); const c = document.querySelector("#manualBox .type-head .crumb"); if (c) c.textContent = "No microphone?"; }
   Object.assign(R, {on:true, stream, t0:performance.now(), levels:[], committed:"", sessFinal:"", sessInterim:"", srError:"", chunks:[], audioUrl:null, finals:[], seen:new Set(), sess:0});
   R.ctx = new (window.AudioContext || window.webkitAudioContext)();
   const src = R.ctx.createMediaStreamSource(stream);
@@ -696,13 +696,61 @@ startRec = async function(){
   $("live").innerHTML = `<span class="sub">Listening…</span>`;
 };
 
+/* ---- Stop: if the browser couldn't turn speech into text (Brave, Safari, Firefox,
+   no internet), keep the recording and ask the learner to type the words,
+   so the voice is still checked from the audio ---- */
+const IS_BRAVE = !!(navigator.brave && navigator.brave.isBrave);
+let pendingAudio = false;
+function askToType(msg){
+  pendingAudio = true;
+  $("recStatus").textContent = msg;
+  const n = $("simNote"); if (n) n.remove();
+  $("manualSecs").value = "";
+  let w = $("typeWhy"); if (!w){ w = document.createElement("div"); w.id = "typeWhy"; w.className = "dl-simnote"; $("manualText").closest("label").before(w); }
+  w.textContent = msg;
+  const crumb = document.querySelector("#manualBox .type-head .crumb"); if (crumb) crumb.textContent = "Recording saved";
+  $("manualBox").open = true;
+}
+stopRec = async function(){
+  const R = recState; if (!R.on) return;
+  R.on = false; clearInterval(R.timer);
+  const endT = (performance.now()-R.t0)/1000;
+  $("recBtn").classList.remove("on"); $("recBtn").querySelector("span").textContent = "Start recording"; $("recMeter").style.width = "0";
+  $("recStatus").textContent = "Finishing…";
+  if (R.mr && R.mr.state !== "inactive"){ await new Promise(res => { R.mr.onstop = res; R.mr.stop(); }); R.audioUrl = URL.createObjectURL(new Blob(R.chunks, {type:R.mr.mimeType || "audio/webm"})); }
+  R.stream.getTracks().forEach(t => t.stop()); try { R.ctx.close(); } catch {}
+  if (SR && R.rec){
+    await new Promise(res => { R.finish = res; try { R.rec.stop(); } catch { res(); } setTimeout(res, 3000); });
+    R.finish = null;
+  }
+  const transcript = (R.committed + R.sessFinal + " " + R.sessInterim).replace(/\s+/g," ").trim();
+  const timing = analyseLevels(R.levels, endT);
+  if (!transcript){
+    const why = IS_BRAVE ? "Brave can't turn speech into text. Your recording is saved: type what you said and your voice will still be checked. (For automatic text, open the tool in Google Chrome.)"
+      : !SR ? "This browser can't turn speech into text. Your recording is saved: type what you said and your voice will still be checked. (Use Google Chrome for automatic text.)"
+      : R.srError === "not-allowed" || R.srError === "service-not-allowed" ? "Speech-to-text was blocked. Your recording is saved: type what you said and your voice will still be checked."
+      : R.srError === "network" ? "Speech-to-text needs internet and couldn't connect. Your recording is saved: type what you said and your voice will still be checked."
+      : "No words were recognised. Your recording is saved: type what you said and your voice will still be checked.";
+    if (R.chunks && R.chunks.length) askToType(why);
+    else $("recStatus").textContent = "Nothing was recorded. Check the microphone and try again.";
+    return;
+  }
+  pendingAudio = false;
+  $("recStatus").textContent = "";
+  scoreSpeech(transcript, timing, R.audioUrl, "mic");
+};
+(function(){
+  const el = $("srEngine"); if (!el) return;
+  if (IS_BRAVE){ el.className = "engine off"; el.querySelector("span").textContent = "Speech-to-text: not in Brave"; el.title = "Brave doesn't support speech-to-text. You can still record and type your words, or use Google Chrome."; }
+})();
+
 /* ---- Type instead: the scripted test replies from the rules doc ---- */
 const simIdx = {};
 const sampleBtn = $("manualSample"); if (sampleBtn) sampleBtn.textContent = "Fill a test reply";
 const typeTitle = $("typeTitle"); if (typeTitle) typeTitle.textContent = "Type what was said";
 $("manualSample").onclick = () => {
   const t = STASKS[sCurrent], i = simIdx[sCurrent] = ((simIdx[sCurrent] ?? -1) + 1) % t.tests.length, x = t.tests[i];
-  SIM = x; $("manualText").value = x.say;
+  SIM = x; pendingAudio = false; { const w = $("typeWhy"); if (w) w.remove(); } $("manualText").value = x.say;
   $("manualSecs").value = (x.d.dur ?? wc(x.say) / (x.d.wpm || 140) * 60).toFixed(1);
   let n = $("simNote"); if (!n){ n = document.createElement("div"); n.id = "simNote"; n.className = "dl-simnote"; $("manualText").parentNode.after(n); }
   n.textContent = `Test ${x.id}${x.note ? " (" + x.note + ")" : ""}: scored with the delivery described in the rules doc. Expected: ${x.expect[0] == null ? x.expect[1] : (x.atMost ? "at most " : "") + x.expect[0] + ", " + x.expect[1]}.`;
@@ -726,6 +774,13 @@ scoreSpeech = async function(transcript, timing, audioUrl, source){
       const blob = new Blob(recState.chunks || [], {type:(recState.mr && recState.mr.mimeType) || "audio/webm"});
       const {x, sr} = await decode(await blob.arrayBuffer());
       A = analyse(x, sr); M = measuresFromAudio(text, t, A);
+    } catch(e){ M = measuresTyped(text, timing.speakSecs); }
+  } else if (source === "typed" && pendingAudio && recState.chunks && recState.chunks.length){
+    text = transcript;
+    try {
+      const blob = new Blob(recState.chunks, {type:(recState.mr && recState.mr.mimeType) || "audio/webm"});
+      const {x, sr} = await decode(await blob.arrayBuffer());
+      A = analyse(x, sr); M = measuresFromAudio(text, t, A); audioUrl = recState.audioUrl;
     } catch(e){ M = measuresTyped(text, timing.speakSecs); }
   } else if (SIM && norm(transcript).trim() === norm(SIM.say).trim()){
     sim = SIM; M = measuresFromSim(SIM.say, t, SIM); text = SIM.say;
